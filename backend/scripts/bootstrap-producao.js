@@ -38,8 +38,11 @@ const password = () => randomBytes(9).toString('base64url');
 const omit = (row, ...keys) => Object.fromEntries(Object.entries(row).filter(([k]) => !keys.includes(k)));
 
 // Reenvia uma imagem do upload local para o armazenamento de destino (Vercel Blob, se configurado)
+const skippedImages = [];
 async function copyImage(url, folder) {
   if (!url || url.startsWith('http')) return url;
+  // sem a chave do Vercel Blob a imagem ficaria só no disco desta máquina (link quebrado na nuvem)
+  if (!process.env.BLOB_READ_WRITE_TOKEN) { skippedImages.push(url); return null; }
   const rel = url.replace(/^.*?\/uploads\//, '');
   const buffer = await fs.readFile(path.join(uploadRoot(), rel));
   return saveImage({ buffer }, folder);
@@ -122,6 +125,10 @@ async function main() {
 
   console.log(`\nArena "${out.name}" criada (id ${out.id}): ${courts.length} quadras, ${hours.length} faixas de horário, ${menuItems.length} itens de cardápio.`);
   console.log(`Logo: ${logoUrl || '(sem logo)'}`);
+  if (skippedImages.length) {
+    console.log(`\nAtenção: ${skippedImages.length} imagem(ns) não copiada(s) (falta BLOB_READ_WRITE_TOKEN no .env.production).`);
+    console.log('Envie a logo em Painel > Dados e identidade e as fotos em Cardápio, já no endereço do Vercel.');
+  }
   console.log('\nAcessos (anote agora: as senhas não ficam salvas em lugar nenhum):');
   if (masterExists) console.log(`  Master:        ${MASTER_EMAIL} (já existia, senha mantida)`);
   else console.log(`  Master:        ${MASTER_EMAIL}  /  ${masterPass}`);
