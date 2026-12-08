@@ -317,13 +317,17 @@ async function main() {
     const snapshot = (r) => ({ id: r.id, name: r.name, placements: r.placements, participationPoints: 0, pointsPerWin: 0, rounding: 'NONE', minMatchesPlayed: 0 });
 
     // atletas: reaproveita pelo nome; liga cada um às categorias em que jogou
+    // em lote: poucas idas ao banco (importante quando o banco está longe)
     const athleteIds = new Map();
-    let athletesCreated = 0;
-    for (const [key, p] of people) {
-      let a = await tx.athlete.findFirst({ where: { fullName: { equals: p.fullName, mode: 'insensitive' } } });
-      if (!a) { a = await tx.athlete.create({ data: { fullName: p.fullName } }); athletesCreated++; }
-      athleteIds.set(key, a.id);
+    const existingAthletes = await tx.athlete.findMany({ select: { id: true, fullName: true } });
+    const byLowerName = new Map(existingAthletes.map((a) => [a.fullName.toLowerCase(), a.id]));
+    const missing = [...people].filter(([, p]) => !byLowerName.has(p.fullName.toLowerCase()));
+    if (missing.length) {
+      const created = await tx.athlete.createManyAndReturn({ data: missing.map(([, p]) => ({ fullName: p.fullName })), select: { id: true, fullName: true } });
+      created.forEach((a) => byLowerName.set(a.fullName.toLowerCase(), a.id));
     }
+    const athletesCreated = missing.length;
+    for (const [key, p] of people) athleteIds.set(key, byLowerName.get(p.fullName.toLowerCase()));
     const athleteCategory = new Set();
     for (const st of sortedStages) for (const [catName, entries] of st.categories) for (const e of entries) athleteCategory.add(`${athleteIds.get(e.person)}|${categoryIds.get(catName).id}`);
     await tx.athleteCategory.createMany({
@@ -354,18 +358,23 @@ async function main() {
             status: 'HOMOLOGATED', homologatedAt: day(st.date),
           },
         });
-        for (const e of entries.sort((x, y) => x.placement - y.placement)) {
-          const athleteId = athleteIds.get(e.person);
-          const reg = await tx.registration.create({ data: { stageCategoryId: sc.id, athleteId } });
-          await tx.athleteStagePoints.create({
-            data: {
-              athleteId, stageCategoryId: sc.id, registrationId: reg.id, circuitId: circuit.id, categoryId: cat.id,
+        const sorted = entries.sort((x, y) => x.placement - y.placement);
+        const regs = await tx.registration.createManyAndReturn({
+          data: sorted.map((e) => ({ stageCategoryId: sc.id, athleteId: athleteIds.get(e.person) })),
+          select: { id: true, athleteId: true },
+        });
+        const regByAthlete = new Map(regs.map((r) => [r.athleteId, r.id]));
+        await tx.athleteStagePoints.createMany({
+          data: sorted.map((e) => {
+            const athleteId = athleteIds.get(e.person);
+            return {
+              athleteId, stageCategoryId: sc.id, registrationId: regByAthlete.get(athleteId), circuitId: circuit.id, categoryId: cat.id,
               placement: e.placement, placementPoints: e.points, participationPoints: 0, winPoints: 0,
               totalPoints: e.points, wins: 0, losses: 0, scoringSnapshot: snapshot(rule), homologatedAt: day(st.date),
-            },
-          });
-          pointsRows++;
-        }
+            };
+          }),
+        });
+        pointsRows += sorted.length;
         await recomputeRanking(tx, circuit.id, cat.id, { historyStageId: stage.id });
       }
     }
@@ -379,7 +388,7 @@ async function main() {
     });
 
     return { circuit, categoriesCreated, athletesCreated, pointsRows };
-  }, { timeout: 300000, maxWait: 20000 });
+  }, { timeout: 900000, maxWait: 20000 });
 
   console.log(`\nImportado no circuito "${result.circuit.name}" (id ${result.circuit.id}).`);
   console.log(`  categorias novas: ${result.categoriesCreated} | atletas novos: ${result.athletesCreated} | resultados gravados: ${result.pointsRows}`);
@@ -402,5 +411,5 @@ async function main() {
 }
 
 main()
-  .catch((e) => { console.error('\nErro:', e.message); process.exitCode = 1; })
+  .catch((e) => { console.error('\nErro:', e.message || e.code || e.name || e); if (!e.message) console.error(e); process.exitCode = 1; })
   .finally(() => prisma.$disconnect());

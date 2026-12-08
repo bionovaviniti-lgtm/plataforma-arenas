@@ -3,7 +3,7 @@
   "buildCommand": "",
   "outputDirectory": "public",
   "regions": [
-    "gru1"
+    "pdx1"
   ],
   "functions": {
     "api/index.js": {
