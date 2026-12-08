@@ -1,0 +1,121 @@
+@import 'tailwindcss';
+
+/* Cores da arena: definidas em tempo de execução (ArenaProvider) a partir do cadastro da arena */
+:root {
+  --arena-primary: #2b7769;
+  --arena-secondary: #dc6c2b;
+  --arena-accent: #ded47e;
+  --arena-ink: #0e3a33;
+}
+
+@theme inline {
+  --color-brand: var(--arena-primary);
+  --color-brand-2: var(--arena-secondary);
+  --color-accent: var(--arena-accent);
+  --color-ink: var(--arena-ink);
+  --color-sand: #f6f1e3;
+  --color-sand-2: #ede5cc;
+  --color-line: #e3d9c0;
+  --color-muted: #4a6560;
+  --font-display: 'Unbounded', ui-sans-serif, system-ui, sans-serif;
+  --font-sans: 'Figtree', ui-sans-serif, system-ui, sans-serif;
+}
+
+/* Escala de cantos mais reta: valem para todo o sistema (rounded-xl, rounded-2xl etc.).
+   Ajuste aqui se quiser mais ou menos arredondado. */
+@theme {
+  --radius-xs: 1px;
+  --radius-sm: 2px;
+  --radius-md: 3px;
+  --radius-lg: 4px;
+  --radius-xl: 5px;
+  --radius-2xl: 6px;
+  --radius-3xl: 8px;
+}
+
+/* Ícones com traço mais fino = visual mais detalhado */
+svg.lucide {
+  stroke-width: 1.75;
+}
+
+html {
+  -webkit-tap-highlight-color: transparent;
+}
+body {
+  @apply bg-sand font-sans text-ink antialiased;
+}
+:focus-visible {
+  outline: 2px solid var(--arena-secondary);
+  outline-offset: 2px;
+}
+@media (prefers-reduced-motion: reduce) {
+  * {
+    animation: none !important;
+    transition: none !important;
+  }
+}
+
+@utility btn {
+  @apply inline-flex min-h-9 items-center justify-center gap-1.5 rounded-md px-3.5 text-[13px] font-semibold transition disabled:cursor-not-allowed disabled:opacity-50 [&_svg]:size-3.5;
+}
+
+@utility btn-primary {
+  @apply btn bg-ink text-white shadow-[inset_0_1px_0_rgb(255_255_255/0.12),0_1px_2px_rgb(0_0_0/0.15)] hover:brightness-125;
+}
+
+@utility btn-brand {
+  @apply btn bg-brand-2 text-ink shadow-[inset_0_1px_0_rgb(255_255_255/0.25),0_1px_2px_rgb(0_0_0/0.12)] hover:brightness-110;
+}
+
+@utility btn-ghost {
+  @apply btn border border-line bg-white text-ink shadow-[0_1px_1px_rgb(0_0_0/0.04)] hover:border-muted/40 hover:bg-sand;
+}
+
+@utility btn-danger {
+  @apply btn bg-red-700 text-white shadow-[inset_0_1px_0_rgb(255_255_255/0.12)] hover:bg-red-800;
+}
+
+/* fora das camadas para sempre vencer o tamanho padrão dos botões */
+.btn-sm {
+  @apply min-h-7 rounded px-2.5 text-xs whitespace-nowrap;
+}
+
+@utility input {
+  @apply min-h-9 w-full rounded-md border border-line bg-white px-2.5 text-[13px] text-ink shadow-[inset_0_1px_1px_rgb(0_0_0/0.03)] placeholder:text-muted/60 focus:border-brand focus:ring-2 focus:ring-brand/15 focus:outline-none;
+}
+
+@utility label {
+  @apply mb-1 block text-[11px] font-semibold tracking-wide text-muted uppercase;
+}
+
+@utility card {
+  @apply rounded-lg border border-line/80 bg-white shadow-[0_1px_2px_rgb(14_58_51/0.04)];
+}
+
+@utility h-display {
+  @apply font-display font-bold tracking-tight;
+}
+
+/* rótulo pequeno em caixa alta, para cabeçalhos de seção e métricas */
+@utility eyebrow {
+  @apply text-[10px] font-semibold tracking-[0.08em] text-muted uppercase;
+}
+
+@utility table-base {
+  @apply w-full text-left text-[13px] tabular-nums;
+}
+
+/* linhas da quadra de areia: elemento gráfico do portal */
+@utility court-lines {
+  background-image: linear-gradient(to right, transparent calc(50% - 1px), rgb(255 255 255 / 0.07) calc(50% - 1px), rgb(255 255 255 / 0.07) calc(50% + 1px), transparent calc(50% + 1px));
+}
+
+.table-base th {
+  @apply border-b border-line bg-sand/50 px-3 py-1.5 text-[10px] font-semibold tracking-[0.06em] text-muted uppercase;
+}
+.table-base td {
+  @apply border-b border-line/50 px-3 py-2 align-middle;
+}
+.table-base tbody tr {
+  @apply transition-colors hover:bg-sand/40;
+}

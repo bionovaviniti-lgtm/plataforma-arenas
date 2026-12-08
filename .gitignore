@@ -1,0 +1,16 @@
+node_modules/
+.env
+dist/
+*.log
+prisma.config.local-test.mjs
+backend/uploads/
+coverage/
+
+# ambientes e dados locais
+.env.*
+!.env.example
+.vercel/
+backend/scripts/*.local.*
+# planilhas com dados de atletas: ficam só na máquina
+docs/importacao/
+*.xlsx

@@ -1,0 +1,921 @@
+// Plataforma de gestão de arenas: torneios (beach tennis, vôlei de areia, futevôlei),
+// agendamento de quadras e cardápio com pedidos. Multi-arena: cada arena tem seu subdomínio
+// e todos os dados levam arenaId (filtrado automaticamente em src/lib/tenant.js).
+// Banco: PostgreSQL | ORM: Prisma
+
+generator client {
+  provider   = "prisma-client-js"
+  // cliente sem binário nativo: usa o driver "pg" (adapter) para falar com o PostgreSQL
+  engineType = "client"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ---------------------------------------------------------------------------
+// Enums
+// ---------------------------------------------------------------------------
+
+enum UserRole {
+  SUPERADMIN // dono da plataforma: cria arenas e entra no painel de qualquer uma
+  ADMIN // administrador da arena: tudo, inclusive usuários da arena
+  ORGANIZER // torneios: circuitos, etapas, atletas, grupos, homologação
+  RESULTS_OPERATOR // lança e corrige resultados
+  ATTENDANT // atendimento: agenda de quadras e pedidos do cardápio
+}
+
+enum ArenaStatus {
+  TRIAL
+  ACTIVE
+  SUSPENDED // portal e painel bloqueados (ex.: mensalidade em atraso)
+  CANCELLED
+}
+
+enum Sport {
+  BEACH_TENNIS
+  BEACH_VOLLEYBALL
+  FOOTVOLLEY
+}
+
+enum BookingStatus {
+  PENDING // pedido do cliente, aguardando a arena
+  CONFIRMED
+  CANCELLED
+  COMPLETED
+  NO_SHOW
+}
+
+enum BookingSource {
+  ONLINE
+  ADMIN
+}
+
+enum OrderStatus {
+  RECEIVED
+  PREPARING
+  READY
+  DELIVERED
+  CANCELLED
+}
+
+enum CircuitStatus {
+  PLANNING
+  ACTIVE
+  FINISHED
+  ARCHIVED
+}
+
+enum CircuitPeriod {
+  QUARTERLY
+  SEMIANNUAL
+  ANNUAL
+  CUSTOM
+}
+
+enum Modality {
+  MALE
+  FEMALE
+  MIXED
+  OPEN
+}
+
+// Duplas fixas: cada inscrição é uma dupla.
+// Duplas rotativas: cada inscrição é um atleta; as parcerias mudam a cada jogo.
+enum ParticipantType {
+  FIXED_PAIR
+  ROTATING
+}
+
+enum StageStatus {
+  PLANNING
+  REGISTRATION_OPEN
+  REGISTRATION_CLOSED
+  IN_PROGRESS
+  FINISHED
+}
+
+enum StageFormat {
+  GROUPS // somente fase de grupos
+  GROUPS_KNOCKOUT // grupos + mata-mata
+  KNOCKOUT // somente mata-mata
+}
+
+enum StageCategoryStatus {
+  REGISTRATION // inscrições editáveis
+  GROUPS_CONFIRMED // grupos e jogos criados
+  KNOCKOUT_CONFIRMED // chave do mata-mata criada
+  HOMOLOGATED // pontos atribuídos ao ranking
+}
+
+enum RegistrationStatus {
+  ACTIVE
+  WITHDRAWN
+}
+
+enum MatchPhase {
+  GROUP
+  KNOCKOUT
+}
+
+enum MatchStatus {
+  SCHEDULED
+  IN_PROGRESS
+  FINISHED
+  WALKOVER
+  CANCELLED
+}
+
+enum MatchSide {
+  A
+  B
+}
+
+// ---------------------------------------------------------------------------
+// Administração
+// ---------------------------------------------------------------------------
+
+model AdminUser {
+  id           Int       @id @default(autoincrement())
+  arenaId      Int? // vazio para o SUPERADMIN
+  arena        Arena?    @relation(fields: [arenaId], references: [id], onDelete: Cascade)
+  name         String
+  email        String    @unique
+  passwordHash String
+  role         UserRole  @default(ORGANIZER)
+  active       Boolean   @default(true)
+  lastLoginAt  DateTime?
+  createdAt    DateTime  @default(now())
+  updatedAt    DateTime  @updatedAt
+
+  auditLogs    AuditLog[]
+  matchResults MatchResult[]
+
+  @@index([arenaId])
+  @@map("admin_users")
+}
+
+model AuditLog {
+  id        Int        @id @default(autoincrement())
+  arenaId   Int? // vazio para ações da plataforma
+  userId    Int?
+  user      AdminUser? @relation(fields: [userId], references: [id], onDelete: SetNull)
+  action    String // ex: CREATE, UPDATE, DELETE, LOGIN, GENERATE_GROUPS, RESULT_CORRECTED
+  entity    String // ex: Athlete, Match, StageCategory
+  entityId  String?
+  summary   String?
+  details   Json?
+  ip        String?
+  createdAt DateTime   @default(now())
+
+  @@index([arenaId, createdAt])
+  @@index([entity, entityId])
+  @@map("audit_logs")
+}
+
+// Cada arena cliente da plataforma (tenant)
+model Arena {
+  id                Int         @id @default(autoincrement())
+  slug              String      @unique // subdomínio: slug.dominio-da-plataforma
+  customDomain      String?     @unique // domínio próprio opcional (ex.: torneios.arenax.com.br)
+  name              String
+  logoUrl           String?
+  primaryColor      String      @default("#2B7769")
+  secondaryColor    String      @default("#DC6C2B")
+  accentColor       String      @default("#DED47E")
+  instagram         String?
+  whatsapp          String?
+  city              String?
+  address           String?
+  timezone          String      @default("America/Sao_Paulo")
+  sports            Json        @default("[\"BEACH_TENNIS\"]")
+  // módulos contratados: { "tournaments": true, "bookings": true, "menu": true }
+  modules           Json        @default("{\"tournaments\":true,\"bookings\":true,\"menu\":true}")
+  // regras de agendamento: antecedência, janela, cancelamento, confirmação
+  bookingSettings   Json        @default("{\"minAdvanceMinutes\":60,\"maxDaysAhead\":30,\"cancelUntilHours\":2,\"requireConfirmation\":true,\"maxActivePerPhone\":3}")
+  menuSettings      Json        @default("{\"ordersEnabled\":true}")
+  // controle comercial (feito pelo dono da plataforma)
+  status            ArenaStatus @default(TRIAL)
+  plan              String?
+  monthlyPriceCents Int?
+  nextDueDate       DateTime?
+  billingNotes      String?
+  orderSeq          Int         @default(0) // numeração dos pedidos
+  createdAt         DateTime    @default(now())
+  updatedAt         DateTime    @updatedAt
+
+  users AdminUser[]
+
+  @@map("arenas")
+}
+
+// ---------------------------------------------------------------------------
+// Circuitos, temporadas e categorias
+// ---------------------------------------------------------------------------
+
+model Season {
+  id        Int       @id @default(autoincrement())
+  arenaId   Int
+  name      String // ex: "2027" ou "2027/1"
+  year      Int
+  startDate DateTime?
+  endDate   DateTime?
+  createdAt DateTime  @default(now())
+
+  circuits Circuit[]
+
+  @@unique([arenaId, name])
+  @@map("seasons")
+}
+
+model Circuit {
+  id            Int           @id @default(autoincrement())
+  arenaId       Int
+  name          String
+  description   String?
+  seasonId      Int?
+  season        Season?       @relation(fields: [seasonId], references: [id], onDelete: SetNull)
+  period        CircuitPeriod @default(ANNUAL)
+  startDate     DateTime?
+  endDate       DateTime?
+  status        CircuitStatus @default(PLANNING)
+  rules         String? // regulamento em texto livre
+  // { "countBestStages": null | number, "minStagesForRanking": number }
+  rankingConfig Json          @default("{}")
+  createdAt     DateTime      @default(now())
+  updatedAt     DateTime      @updatedAt
+
+  categories     CircuitCategory[]
+  stages         Stage[]
+  scoringRules   ScoringRule[]
+  stagePoints    AthleteStagePoints[]
+  rankings       Ranking[]
+  rankingHistory RankingHistory[]
+
+  @@index([arenaId])
+  @@map("circuits")
+}
+
+model Category {
+  id                 Int             @id @default(autoincrement())
+  arenaId            Int
+  name               String
+  description        String?
+  sport              Sport           @default(BEACH_TENNIS)
+  modality           Modality        @default(OPEN)
+  participantType    ParticipantType @default(FIXED_PAIR)
+  rules              String?
+  minParticipants    Int             @default(3)
+  maxParticipants    Int?
+  groupSize          Int             @default(4) // tamanho alvo dos grupos
+  minGroupSize       Int             @default(3)
+  maxGroupSize       Int             @default(5)
+  qualifiersPerGroup Int             @default(2)
+  // ordem dos critérios de desempate, ex: ["WINS","SET_DIFF","GAME_DIFF","HEAD_TO_HEAD"]
+  tiebreakers        Json            @default("[\"WINS\",\"SET_DIFF\",\"GAME_DIFF\",\"HEAD_TO_HEAD\"]")
+  // pontos da classificação do grupo por resultado
+  standingPoints     Json            @default("{\"win\":1,\"loss\":0}")
+  // formato do placar: GAMES (beach tennis) ou POINTS (vôlei de areia, futevôlei)
+  // { "unit": "GAMES"|"POINTS", "setsToWin": 1|2|3, "target": 6|18|21, "lastSetTarget": 15, "winBy": 1|2 }
+  scoreFormat        Json            @default("{\"unit\":\"GAMES\",\"setsToWin\":1,\"target\":6,\"winBy\":1}")
+  active             Boolean         @default(true)
+  createdAt          DateTime        @default(now())
+  updatedAt          DateTime        @updatedAt
+
+  circuits        CircuitCategory[]
+  athletes        AthleteCategory[]
+  stageCategories StageCategory[]
+  scoringRules    ScoringRule[]
+  stagePoints     AthleteStagePoints[]
+  rankings        Ranking[]
+  rankingHistory  RankingHistory[]
+
+  @@unique([arenaId, name])
+  @@map("categories")
+}
+
+model CircuitCategory {
+  circuitId  Int
+  categoryId Int
+  circuit    Circuit  @relation(fields: [circuitId], references: [id], onDelete: Cascade)
+  category   Category @relation(fields: [categoryId], references: [id], onDelete: Restrict)
+
+  @@id([circuitId, categoryId])
+  @@map("circuit_categories")
+}
+
+// ---------------------------------------------------------------------------
+// Atletas e duplas
+// ---------------------------------------------------------------------------
+
+model Athlete {
+  id        Int       @id @default(autoincrement())
+  arenaId   Int
+  fullName  String
+  nickname  String?
+  photoUrl  String?
+  birthDate DateTime?
+  phone     String?
+  email     String?
+  active    Boolean   @default(true)
+  createdAt DateTime  @default(now())
+  updatedAt DateTime  @updatedAt
+
+  categories     AthleteCategory[]
+  pairsAsFirst   Pair[]               @relation("PairAthlete1")
+  pairsAsSecond  Pair[]               @relation("PairAthlete2")
+  registrations  Registration[]
+  stagePoints    AthleteStagePoints[]
+  rankings       Ranking[]
+  rankingHistory RankingHistory[]
+
+  @@index([fullName])
+  @@index([arenaId])
+  @@map("athletes")
+}
+
+model AthleteCategory {
+  athleteId  Int
+  categoryId Int
+  athlete    Athlete  @relation(fields: [athleteId], references: [id], onDelete: Cascade)
+  category   Category @relation(fields: [categoryId], references: [id], onDelete: Cascade)
+
+  @@id([athleteId, categoryId])
+  @@map("athlete_categories")
+}
+
+// Dupla reutilizável entre etapas. athlete1Id < athlete2Id (normalizado no serviço),
+// assim a mesma dupla nunca é duplicada.
+model Pair {
+  id         Int      @id @default(autoincrement())
+  arenaId    Int
+  athlete1Id Int
+  athlete2Id Int
+  athlete1   Athlete  @relation("PairAthlete1", fields: [athlete1Id], references: [id], onDelete: Restrict)
+  athlete2   Athlete  @relation("PairAthlete2", fields: [athlete2Id], references: [id], onDelete: Restrict)
+  createdAt  DateTime @default(now())
+
+  registrations Registration[]
+
+  @@unique([athlete1Id, athlete2Id])
+  @@map("pairs")
+}
+
+// ---------------------------------------------------------------------------
+// Etapas
+// ---------------------------------------------------------------------------
+
+model Stage {
+  id                Int         @id @default(autoincrement())
+  arenaId           Int
+  circuitId         Int
+  circuit           Circuit     @relation(fields: [circuitId], references: [id], onDelete: Restrict)
+  name              String
+  date              DateTime?
+  location          String?
+  registrationStart DateTime?
+  registrationEnd   DateTime?
+  format            StageFormat @default(GROUPS_KNOCKOUT)
+  status            StageStatus @default(PLANNING)
+  notes             String?
+  createdAt         DateTime    @default(now())
+  updatedAt         DateTime    @updatedAt
+
+  categories     StageCategory[]
+  scoringRules   ScoringRule[]
+  rankingHistory RankingHistory[]
+
+  @@index([circuitId])
+  @@index([arenaId])
+  @@map("stages")
+}
+
+// Uma categoria disputada dentro de uma etapa. É aqui que ficam as regras efetivas
+// (copiadas da categoria no momento da criação e editáveis por etapa).
+model StageCategory {
+  id                  Int                 @id @default(autoincrement())
+  arenaId             Int
+  stageId             Int
+  categoryId          Int
+  stage               Stage               @relation(fields: [stageId], references: [id], onDelete: Cascade)
+  category            Category            @relation(fields: [categoryId], references: [id], onDelete: Restrict)
+  participantType     ParticipantType
+  groupSize           Int
+  minGroupSize        Int
+  maxGroupSize        Int
+  qualifiersPerGroup  Int
+  tiebreakers         Json
+  standingPoints      Json
+  scoreFormat         Json
+  scoringRuleId       Int? // tabela específica para esta etapa/categoria (opcional)
+  scoringRule         ScoringRule?        @relation(fields: [scoringRuleId], references: [id], onDelete: SetNull)
+  status              StageCategoryStatus @default(REGISTRATION)
+  // ajustes manuais da classificação final: [{ "registrationId": 1, "placement": 3 }]
+  placementOverrides  Json?
+  groupsConfirmedAt   DateTime?
+  knockoutConfirmedAt DateTime?
+  homologatedAt       DateTime?
+  createdAt           DateTime            @default(now())
+  updatedAt           DateTime            @updatedAt
+
+  registrations Registration[]
+  groups        Group[]
+  matches       Match[]
+  stagePoints   AthleteStagePoints[]
+
+  @@unique([stageId, categoryId])
+  @@index([arenaId])
+  @@map("stage_categories")
+}
+
+// Inscrição: uma dupla (FIXED_PAIR) ou um atleta (ROTATING).
+// As inscrições são feitas fora do sistema; aqui a arena lança os participantes confirmados.
+model Registration {
+  id              Int                @id @default(autoincrement())
+  arenaId         Int
+  stageCategoryId Int
+  stageCategory   StageCategory      @relation(fields: [stageCategoryId], references: [id], onDelete: Cascade)
+  pairId          Int?
+  pair            Pair?              @relation(fields: [pairId], references: [id], onDelete: Restrict)
+  athleteId       Int?
+  athlete         Athlete?           @relation(fields: [athleteId], references: [id], onDelete: Restrict)
+  seed            Int? // cabeça de chave (1 = melhor)
+  status          RegistrationStatus @default(ACTIVE)
+  createdAt       DateTime           @default(now())
+
+  groupParticipant GroupParticipant?
+  standing         GroupStanding?
+  stagePoints      AthleteStagePoints[]
+
+  @@unique([stageCategoryId, pairId])
+  @@unique([stageCategoryId, athleteId])
+  @@index([arenaId])
+  @@map("registrations")
+}
+
+model Group {
+  id              Int           @id @default(autoincrement())
+  arenaId         Int
+  stageCategoryId Int
+  stageCategory   StageCategory @relation(fields: [stageCategoryId], references: [id], onDelete: Cascade)
+  name            String // "A", "B", ...
+  order           Int
+
+  participants GroupParticipant[]
+  matches      Match[]
+  standings    GroupStanding[]
+
+  @@unique([stageCategoryId, name])
+  @@map("groups")
+}
+
+model GroupParticipant {
+  id             Int          @id @default(autoincrement())
+  groupId        Int
+  group          Group        @relation(fields: [groupId], references: [id], onDelete: Cascade)
+  registrationId Int          @unique // uma inscrição pertence a um único grupo
+  registration   Registration @relation(fields: [registrationId], references: [id], onDelete: Cascade)
+  slot           Int // posição dentro do grupo (1..n)
+
+  @@map("group_participants")
+}
+
+// Lados de uma partida:
+//  - FIXED_PAIR: sideA1 e sideB1 são inscrições de dupla; A2/B2 ficam vazios.
+//  - ROTATING: A1+A2 contra B1+B2, todas inscrições individuais.
+model Match {
+  id              Int           @id @default(autoincrement())
+  arenaId         Int
+  stageCategoryId Int
+  stageCategory   StageCategory @relation(fields: [stageCategoryId], references: [id], onDelete: Cascade)
+  groupId         Int?
+  group           Group?        @relation(fields: [groupId], references: [id], onDelete: Cascade)
+  phase           MatchPhase
+  round           Int // rodada no grupo ou fase do mata-mata (1 = primeira fase)
+  order           Int // ordem de exibição
+  // chave única do confronto, impede partidas duplicadas
+  pairingKey      String
+  sideA1Id        Int?
+  sideA2Id        Int?
+  sideB1Id        Int?
+  sideB2Id        Int?
+  // mata-mata: vencedor avança para nextMatch no lado nextSide
+  bracketPosition Int?
+  nextMatchId     Int?
+  nextMatch       Match?        @relation("Bracket", fields: [nextMatchId], references: [id], onDelete: SetNull)
+  previousMatches Match[]       @relation("Bracket")
+  nextSide        MatchSide?
+  isBye           Boolean       @default(false)
+  status          MatchStatus   @default(SCHEDULED)
+  winnerSide      MatchSide?
+  court           String?
+  scheduledAt     DateTime?
+  createdAt       DateTime      @default(now())
+  updatedAt       DateTime      @updatedAt
+
+  results MatchResult[]
+
+  @@unique([stageCategoryId, pairingKey])
+  @@index([groupId])
+  @@index([arenaId])
+  @@map("matches")
+}
+
+// Cada lançamento ou correção gera uma nova linha. Somente uma fica current=true;
+// as demais formam o histórico de alterações.
+model MatchResult {
+  id           Int        @id @default(autoincrement())
+  arenaId      Int
+  matchId      Int
+  match        Match      @relation(fields: [matchId], references: [id], onDelete: Cascade)
+  sets         Json // [{ "a": 6, "b": 3 }, ...]
+  setsA        Int
+  setsB        Int
+  gamesA       Int
+  gamesB       Int
+  winnerSide   MatchSide
+  walkover     Boolean    @default(false)
+  current      Boolean    @default(true)
+  reason       String? // motivo da correção
+  recordedById Int?
+  recordedBy   AdminUser? @relation(fields: [recordedById], references: [id], onDelete: SetNull)
+  createdAt    DateTime   @default(now())
+
+  @@index([matchId, current])
+  @@map("match_results")
+}
+
+// Classificação calculada do grupo (recalculada a cada resultado)
+model GroupStanding {
+  id             Int          @id @default(autoincrement())
+  arenaId        Int
+  groupId        Int
+  group          Group        @relation(fields: [groupId], references: [id], onDelete: Cascade)
+  registrationId Int          @unique
+  registration   Registration @relation(fields: [registrationId], references: [id], onDelete: Cascade)
+  position       Int
+  played         Int          @default(0)
+  wins           Int          @default(0)
+  losses         Int          @default(0)
+  points         Int          @default(0)
+  setsWon        Int          @default(0)
+  setsLost       Int          @default(0)
+  gamesWon       Int          @default(0)
+  gamesLost      Int          @default(0)
+  updatedAt      DateTime     @updatedAt
+
+  @@map("group_standings")
+}
+
+// ---------------------------------------------------------------------------
+// Pontuação e ranking
+// ---------------------------------------------------------------------------
+
+// Tabela de pontuação. Escopo pelo mais específico:
+// etapa+categoria (StageCategory.scoringRuleId) > etapa > circuito+categoria > circuito > categoria > padrão
+model ScoringRule {
+  id                  Int       @id @default(autoincrement())
+  arenaId             Int
+  name                String
+  circuitId           Int?
+  circuit             Circuit?  @relation(fields: [circuitId], references: [id], onDelete: Cascade)
+  categoryId          Int?
+  category            Category? @relation(fields: [categoryId], references: [id], onDelete: Cascade)
+  stageId             Int?
+  stage               Stage?    @relation(fields: [stageId], references: [id], onDelete: Cascade)
+  isDefault           Boolean   @default(false)
+  // [{ "from": 1, "to": 1, "points": 100 }, { "from": 5, "to": 8, "points": 30 }]
+  placements          Json
+  participationPoints Float     @default(0)
+  pointsPerWin        Float     @default(0)
+  rounding            String    @default("NONE") // NONE | ROUND | FLOOR | CEIL
+  minMatchesPlayed    Int       @default(0) // elegibilidade para receber pontos
+  createdAt           DateTime  @default(now())
+  updatedAt           DateTime  @updatedAt
+
+  stageCategories StageCategory[]
+
+  @@index([arenaId])
+  @@map("scoring_rules")
+}
+
+// Pontos efetivamente atribuídos (registro histórico imutável frente a mudanças
+// na tabela de pontuação: a regra usada fica salva em scoringSnapshot).
+model AthleteStagePoints {
+  id                  Int           @id @default(autoincrement())
+  arenaId             Int
+  athleteId           Int
+  athlete             Athlete       @relation(fields: [athleteId], references: [id], onDelete: Restrict)
+  stageCategoryId     Int
+  stageCategory       StageCategory @relation(fields: [stageCategoryId], references: [id], onDelete: Cascade)
+  registrationId      Int?
+  registration        Registration? @relation(fields: [registrationId], references: [id], onDelete: SetNull)
+  circuitId           Int
+  circuit             Circuit       @relation(fields: [circuitId], references: [id], onDelete: Restrict)
+  categoryId          Int
+  category            Category      @relation(fields: [categoryId], references: [id], onDelete: Restrict)
+  placement           Int
+  placementPoints     Float
+  participationPoints Float
+  winPoints           Float
+  totalPoints         Float
+  wins                Int
+  losses              Int
+  scoringSnapshot     Json
+  homologatedAt       DateTime      @default(now())
+
+  @@unique([athleteId, stageCategoryId])
+  @@index([circuitId, categoryId])
+  @@map("athlete_stage_points")
+}
+
+model Ranking {
+  id            Int      @id @default(autoincrement())
+  arenaId       Int
+  circuitId     Int
+  circuit       Circuit  @relation(fields: [circuitId], references: [id], onDelete: Cascade)
+  categoryId    Int
+  category      Category @relation(fields: [categoryId], references: [id], onDelete: Cascade)
+  athleteId     Int
+  athlete       Athlete  @relation(fields: [athleteId], references: [id], onDelete: Cascade)
+  position      Int? // vazio quando o atleta ainda não atingiu o mínimo de etapas
+  totalPoints   Float
+  stagesPlayed  Int
+  wins          Int
+  losses        Int
+  bestPlacement Int?
+  updatedAt     DateTime @updatedAt
+
+  @@unique([circuitId, categoryId, athleteId])
+  @@index([circuitId, categoryId, position])
+  @@index([arenaId])
+  @@map("rankings")
+}
+
+// Foto do ranking após cada homologação (evolução do atleta)
+model RankingHistory {
+  id          Int      @id @default(autoincrement())
+  arenaId     Int
+  circuitId   Int
+  circuit     Circuit  @relation(fields: [circuitId], references: [id], onDelete: Cascade)
+  categoryId  Int
+  category    Category @relation(fields: [categoryId], references: [id], onDelete: Cascade)
+  athleteId   Int
+  athlete     Athlete  @relation(fields: [athleteId], references: [id], onDelete: Cascade)
+  stageId     Int?
+  stage       Stage?   @relation(fields: [stageId], references: [id], onDelete: SetNull)
+  position    Int
+  totalPoints Float
+  createdAt   DateTime @default(now())
+
+  @@index([athleteId, circuitId, categoryId])
+  @@map("ranking_history")
+}
+
+// ---------------------------------------------------------------------------
+// Agendamento de quadras
+// ---------------------------------------------------------------------------
+
+model Court {
+  id        Int      @id @default(autoincrement())
+  arenaId   Int
+  name      String
+  sports    Json     @default("[\"BEACH_TENNIS\"]")
+  active    Boolean  @default(true)
+  order     Int      @default(0)
+  notes     String?
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  hours    CourtHours[]
+  blocks   CourtBlock[]
+  bookings Booking[]
+  waitlist WaitlistEntry[]
+
+  @@unique([arenaId, name])
+  @@map("courts")
+}
+
+// Funcionamento semanal de cada quadra (uma linha por dia da semana e faixa)
+model CourtHours {
+  id          Int    @id @default(autoincrement())
+  arenaId     Int
+  courtId     Int
+  court       Court  @relation(fields: [courtId], references: [id], onDelete: Cascade)
+  weekday     Int // 0 = domingo ... 6 = sábado
+  openTime    String // "07:00"
+  closeTime   String // "23:00"
+  slotMinutes Int    @default(60)
+  priceCents  Int    @default(0)
+
+  @@index([courtId, weekday])
+  @@map("court_hours")
+}
+
+// Bloqueios: manutenção, torneio, evento
+model CourtBlock {
+  id        Int      @id @default(autoincrement())
+  arenaId   Int
+  courtId   Int
+  court     Court    @relation(fields: [courtId], references: [id], onDelete: Cascade)
+  startsAt  DateTime
+  endsAt    DateTime
+  reason    String
+  createdAt DateTime @default(now())
+
+  @@index([courtId, startsAt])
+  @@map("court_blocks")
+}
+
+model Booking {
+  id            Int           @id @default(autoincrement())
+  arenaId       Int
+  courtId       Int
+  court         Court         @relation(fields: [courtId], references: [id], onDelete: Restrict)
+  startsAt      DateTime
+  endsAt        DateTime
+  customerName  String
+  customerPhone String
+  sport         Sport?
+  status        BookingStatus @default(PENDING)
+  source        BookingSource @default(ONLINE)
+  priceCents    Int           @default(0)
+  paid          Boolean       @default(false)
+  paymentMethod String?
+  paidAt        DateTime? // data do recebimento: é o que entra no caixa do dia
+  notes         String?
+  code          String        @unique // código para o cliente consultar/cancelar
+  seriesId      String? // reservas fixas semanais (mensalistas)
+  cancelReason  String?
+  createdAt     DateTime      @default(now())
+  updatedAt     DateTime      @updatedAt
+
+  @@index([arenaId, startsAt])
+  @@index([courtId, startsAt])
+  @@index([seriesId])
+  @@map("bookings")
+}
+
+// ---------------------------------------------------------------------------
+// Cardápio e pedidos
+// ---------------------------------------------------------------------------
+
+model MenuCategory {
+  id      Int     @id @default(autoincrement())
+  arenaId Int
+  name    String
+  order   Int     @default(0)
+  active  Boolean @default(true)
+
+  items MenuItem[]
+
+  @@unique([arenaId, name])
+  @@map("menu_categories")
+}
+
+model MenuItem {
+  id          Int          @id @default(autoincrement())
+  arenaId     Int
+  categoryId  Int
+  category    MenuCategory @relation(fields: [categoryId], references: [id], onDelete: Restrict)
+  name        String
+  description String?
+  priceCents  Int
+  imageUrl    String?
+  available   Boolean      @default(true)
+  order       Int          @default(0)
+  createdAt   DateTime     @default(now())
+  updatedAt   DateTime     @updatedAt
+
+  orderItems OrderItem[]
+
+  @@index([arenaId, categoryId])
+  @@map("menu_items")
+}
+
+model Order {
+  id            Int         @id @default(autoincrement())
+  arenaId       Int
+  number        Int // sequencial por arena
+  code          String      @unique // para o cliente acompanhar
+  customerName  String
+  customerPhone String?
+  location      String // mesa, quadra ou balcão
+  status        OrderStatus @default(RECEIVED)
+  totalCents    Int
+  notes         String?
+  paid          Boolean     @default(false)
+  paymentMethod String?
+  paidAt        DateTime?
+  source        String      @default("ONLINE")
+  cancelReason  String?
+  createdAt     DateTime    @default(now())
+  updatedAt     DateTime    @updatedAt
+
+  items OrderItem[]
+
+  @@unique([arenaId, number])
+  @@index([arenaId, status, createdAt])
+  @@map("orders")
+}
+
+// Itens guardam nome e preço do momento do pedido (mudar o cardápio não altera pedidos antigos)
+model OrderItem {
+  id             Int       @id @default(autoincrement())
+  orderId        Int
+  order          Order     @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  menuItemId     Int?
+  menuItem       MenuItem? @relation(fields: [menuItemId], references: [id], onDelete: SetNull)
+  name           String
+  unitPriceCents Int
+  quantity       Int
+  notes          String?
+
+  @@map("order_items")
+}
+
+// ---------------------------------------------------------------------------
+// Lista de espera de horários ocupados
+// ---------------------------------------------------------------------------
+// WAITING: aguardando · NOTIFIED: o horário liberou (cliente vê no código e a arena é avisada)
+// BOOKED: a pessoa reservou · CANCELLED: desistiu ou foi removida · EXPIRED: o horário passou
+model WaitlistEntry {
+  id            Int       @id @default(autoincrement())
+  arenaId       Int
+  courtId       Int
+  court         Court     @relation(fields: [courtId], references: [id], onDelete: Cascade)
+  startsAt      DateTime
+  endsAt        DateTime
+  customerName  String
+  customerPhone String
+  code          String    @unique
+  status        String    @default("WAITING")
+  notifiedAt    DateTime?
+  contactedAt   DateTime? // a arena marcou que já avisou pelo WhatsApp
+  createdAt     DateTime  @default(now())
+
+  @@index([arenaId, status, startsAt])
+  @@index([courtId, startsAt])
+  @@map("waitlist_entries")
+}
+
+// ---------------------------------------------------------------------------
+// Mural "encontrar parceiro"
+// ---------------------------------------------------------------------------
+model PartnerPost {
+  id         Int      @id @default(autoincrement())
+  arenaId    Int
+  code       String   @unique // para quem publicou encerrar o anúncio
+  name       String
+  phone      String
+  sport      Sport
+  level      String // INICIANTE, INTERMEDIARIO, AVANCADO
+  category   String? // categoria da arena (ex.: Masculino B), opcional
+  lookingFor String // DUPLA, ADVERSARIOS, COMPLETAR, TREINO
+  startsAt   DateTime
+  message    String?
+  status     String   @default("ACTIVE") // ACTIVE, CLOSED (encontrou), REMOVED (arena tirou)
+  createdAt  DateTime @default(now())
+
+  @@index([arenaId, status, startsAt])
+  @@map("partner_posts")
+}
+
+// ---------------------------------------------------------------------------
+// Caixa: lançamentos avulsos e fechamento do dia
+// ---------------------------------------------------------------------------
+// Reservas e pedidos pagos entram no caixa automaticamente (pela data do pagamento).
+// Aqui ficam mensalidades de aulas, day use, eventos, despesas e retiradas.
+model CashEntry {
+  id            Int      @id @default(autoincrement())
+  arenaId       Int
+  kind          String // IN (entrada) ou OUT (saída)
+  category      String // MENSALIDADE, AULA, DAY_USE, EVENTO, OUTRA_ENTRADA, DESPESA, FORNECEDOR, RETIRADA
+  description   String
+  amountCents   Int
+  paymentMethod String
+  occurredAt    DateTime
+  userId        Int?
+  createdAt     DateTime @default(now())
+
+  @@index([arenaId, occurredAt])
+  @@map("cash_entries")
+}
+
+model CashClosing {
+  id                Int      @id @default(autoincrement())
+  arenaId           Int
+  date              String // AAAA-MM-DD no fuso da arena
+  expectedCashCents Int // dinheiro em espécie esperado pelo sistema
+  countedCashCents  Int // dinheiro contado na gaveta
+  totalInCents      Int
+  totalOutCents     Int
+  notes             String?
+  userId            Int?
+  userName          String?
+  closedAt          DateTime @default(now())
+
+  @@unique([arenaId, date])
+  @@map("cash_closings")
+}
